@@ -1,0 +1,147 @@
+name: Decompile libil2cpp.so -> lib2cpp.c
+
+on:
+  workflow_dispatch:
+    inputs:
+      so_url:
+        description: "Direct URL to libil2cpp.so"
+        required: false
+        default: "https://github.com/harisankardebnath/IL2CPP.so-to-c/releases/download/Il2cpp/libil2cpp.so"
+      function_filter:
+        description: "Only decompile functions whose name contains this (blank = all; 170MB WILL timeout)"
+        required: false
+        default: ""
+      max_functions:
+        description: "Stop after this many functions (0 = no limit). Use ~500 to test the pipeline first."
+        required: false
+        default: "500"
+
+permissions:
+  contents: read
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y unzip jq
+
+      - name: Download libil2cpp.so
+        run: |
+          OUT="$RUNNER_TEMP/libil2cpp.so"
+          curl -fL --retry 3 -o "$OUT" "${{ inputs.so_url }}"
+          echo "SO_PATH=$OUT" >> "$GITHUB_ENV"
+          ls -lh "$OUT"
+
+      - name: Download Ghidra
+        run: |
+          URL=$(curl -s https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest \
+            | jq -r '.assets[] | select(.name | test("ghidra_.*_PUBLIC_.*\\.zip$")) | .browser_download_url' \
+            | head -n1)
+          curl -fL -o "$RUNNER_TEMP/ghidra.zip" "$URL"
+          unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
+          GHIDRA=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_*_PUBLIC' | head -n1)
+          echo "GHIDRA=$GHIDRA" >> "$GITHUB_ENV"
+
+      - name: Write decompile script
+        run: |
+          mkdir -p scripts
+          cat > scripts/DecompileFiltered.java <<'JAVA'
+          import ghidra.app.script.GhidraScript;
+          import ghidra.app.decompiler.*;
+          import ghidra.program.model.listing.*;
+          import java.io.*;
+
+          public class DecompileFiltered extends GhidraScript {
+            public void run() throws Exception {
+              String out = System.getenv("OUT_C");
+              String filter = System.getenv("FUNC_FILTER");
+              String maxStr = System.getenv("MAX_FUNCS");
+              if (filter == null) filter = "";
+              int maxF = 0;
+              try { maxF = Integer.parseInt(maxStr == null ? "0" : maxStr.trim()); } catch (Exception e) {}
+
+              DecompInterface d = new DecompInterface();
+              d.toggleCCode(true);
+              d.setSimplificationStyle("decompile");
+              if (!d.openProgram(currentProgram)) {
+                printerr("open failed: " + d.getLastMessage()); return;
+              }
+
+              try (PrintWriter w = new PrintWriter(new FileWriter(out))) {
+                w.println("/* Ghidra decompilation: " + currentProgram.getName() + " */");
+                w.println("/* filter: " + (filter.isEmpty() ? "(all)" : filter) +
+                          "  max: " + (maxF == 0 ? "unlimited" : maxF) + " */\n");
+
+                FunctionIterator it = currentProgram.getFunctionManager().getFunctions(true);
+                int ok = 0, bad = 0, skipped = 0;
+                long t0 = System.currentTimeMillis();
+
+                while (it.hasNext() && !monitor.isCancelled()) {
+                  if (maxF > 0 && ok >= maxF) { println("Reached max_functions=" + maxF); break; }
+                  Function fn = it.next();
+                  String name = fn.getName();
+                  if (!filter.isEmpty() && !name.contains(filter)) { skipped++; continue; }
+
+                  DecompileResults r = d.decompileFunction(fn, 60, monitor);
+                  if (r != null && r.decompileCompleted()) {
+                    w.println("/* " + name + " @ " + fn.getEntryPoint() + " */");
+                    w.println(r.getDecompiledFunction().getC());
+                    w.println();
+                    ok++;
+                    if (ok % 25 == 0) {
+                      long secs = (System.currentTimeMillis() - t0) / 1000;
+                      println("ok=" + ok + " bad=" + bad + " skipped=" + skipped + " elapsed=" + secs + "s");
+                    }
+                  } else {
+                    w.println("/* FAILED: " + name + " @ " + fn.getEntryPoint() + " */\n");
+                    bad++;
+                  }
+                }
+                println("DONE ok=" + ok + " bad=" + bad + " skipped=" + skipped);
+              } finally { d.dispose(); }
+            }
+          }
+          JAVA
+
+      - name: Run Ghidra headless
+        env:
+          OUT_C: ${{ github.workspace }}/lib2cpp.c
+          FUNC_FILTER: ${{ inputs.function_filter }}
+          MAX_FUNCS: ${{ inputs.max_functions }}
+        run: |
+          "$GHIDRA/support/analyzeHeadless" \
+            "$RUNNER_TEMP/proj" Lib2Cpp \
+            -import "$SO_PATH" \
+            -scriptPath "$GITHUB_WORKSPACE/scripts" \
+            -postScript DecompileFiltered.java \
+            -deleteProject
+
+      - name: Report size & split if needed
+        run: |
+          SIZE=$(stat -c%s lib2cpp.c)
+          echo "lib2cpp.c: $SIZE bytes"
+          {
+            echo "## Result";
+            echo "- Input .so: $(stat -c%s "$SO_PATH") bytes";
+            echo "- Output .c: $SIZE bytes";
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$SIZE" -gt 50000000 ]; then
+            split -b 45M lib2cpp.c lib2cpp.c.part.
+            rm lib2cpp.c
+          fi
+          ls -lh lib2cpp.c* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib2cpp-c
+          path: lib2cpp.c*
+          retention-days: 7
