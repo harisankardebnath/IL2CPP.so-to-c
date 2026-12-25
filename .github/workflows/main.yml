@@ -12,7 +12,7 @@ on:
         required: false
         default: ""
       max_functions:
-        description: "Stop after this many functions (0 = no limit). Use ~500 to test the pipeline first."
+        description: "Stop after this many functions (0 = no limit). 500 is a safe test."
         required: false
         default: "500"
 
@@ -50,6 +50,7 @@ jobs:
           unzip -q "$RUNNER_TEMP/ghidra.zip" -d "$RUNNER_TEMP"
           GHIDRA=$(find "$RUNNER_TEMP" -maxdepth 1 -type d -name 'ghidra_*_PUBLIC' | head -n1)
           echo "GHIDRA=$GHIDRA" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/proj"
 
       - name: Write decompile script
         run: |
@@ -118,6 +119,7 @@ jobs:
           FUNC_FILTER: ${{ inputs.function_filter }}
           MAX_FUNCS: ${{ inputs.max_functions }}
         run: |
+          mkdir -p "$RUNNER_TEMP/proj"
           "$GHIDRA/support/analyzeHeadless" \
             "$RUNNER_TEMP/proj" Lib2Cpp \
             -import "$SO_PATH" \
